@@ -1,0 +1,197 @@
+name: newapi-check
+
+# New API (stand-in for OneStream): GitHub Actions handles the secret + connection smoke
+# test; a Databricks notebook validates the payload and schema.
+# run.yml (the "DayForce" analogue) is intentionally left untouched.
+
+on:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: "Endpoint name from newapi/config/endpoints.json, or 'all'"
+        type: string
+        default: all
+      mode:
+        description: "validate = compare with committed schema; baseline = infer + upload schema artifact"
+        type: choice
+        options: [validate, baseline]
+        default: validate
+  push:
+    branches: [test]
+    paths:
+      - "newapi/**"
+      - ".github/workflows/newapi-check.yml"
+  # schedule:                 # e.g. weekdays 06:00 UTC - validate the API daily
+  #   - cron: "0 6 * * 1-5"
+
+permissions:
+  id-token: write # OIDC token for AWS
+  contents: read # checkout
+
+concurrency:
+  group: newapi-check # one run at a time (shared workspace folder + secret)
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    environment: dev # same environment (and AWS trust) as run.yml
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # inputs.* is empty on push events, so fall back to the defaults.
+      ENDPOINT: ${{ inputs.endpoint || 'all' }}
+      MODE: ${{ inputs.mode || 'validate' }}
+      NEWAPI_BASE_URL: ${{ vars.NEWAPI_BASE_URL }}
+      DBX_SCOPE: ${{ vars.DBX_NEWAPI_SCOPE }}
+      DBX_SECRET_KEY: pat
+      WS_DIR: ${{ vars.DBX_NEWAPI_WORKSPACE_DIR }}/current
+      CONFIG: newapi/config/endpoints.json
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-newapi-${{ github.run_id }}
+          role-duration-seconds: 900
+
+      - name: Read PAT + Databricks SP credentials from Secrets Manager
+        uses: aws-actions/aws-secretsmanager-get-secrets@bead814eeb03652a37ff9666716466c9148f14c5 # v4.0.1
+        with:
+          secret-ids: |
+            NEWAPI,${{ secrets.NEW_API_SECRET_NAME }}
+            DBX,${{ secrets.DBX_SECRET_NAME }}
+          parse-json-secrets: true # -> NEWAPI_PAT, DBX_CLIENT_ID, DBX_CLIENT_SECRET (all masked)
+
+      - name: Check inputs and secret are usable
+        run: |
+          [[ -n "${NEWAPI_PAT:-}" && "$NEWAPI_PAT" != "CHANGE_ME" ]] \
+            || { echo "::error::PAT is empty or still the placeholder in Secrets Manager"; exit 1; }
+          [[ -n "$NEWAPI_BASE_URL" && -n "$DBX_SCOPE" ]] \
+            || { echo "::error::Missing env vars NEWAPI_BASE_URL / DBX_NEWAPI_SCOPE in environment 'dev'"; exit 1; }
+          names=$(jq -r --arg e "$ENDPOINT" '[.endpoints[] | select($e == "all" or .name == $e) | .name] | join(", ")' "$CONFIG")
+          [[ -n "$names" ]] || { echo "::error::Endpoint '$ENDPOINT' not found in $CONFIG"; exit 1; }
+          echo "mode=$MODE  endpoints=$names"
+
+      - name: Connection smoke test (status code only)
+        run: |
+          path=$(jq -r --arg e "$ENDPOINT" '[.endpoints[] | select($e == "all" or .name == $e)][0].path' "$CONFIG")
+          hdr="$RUNNER_TEMP/smoke-headers.txt"
+          code=$(printf 'header = "Authorization: Bearer %s"\n' "$NEWAPI_PAT" \
+            | curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time 30 --retry 2 \
+                   -H 'Accept: application/json' -K - "${NEWAPI_BASE_URL}${path}") || code="curl-error"
+          echo "GET ${path} -> HTTP ${code}"
+          grep -iE '^(content-type|x-ratelimit-remaining):' "$hdr" | tr -d '\r' || true
+          rm -f "$hdr"
+          echo "### New API connection: \`GET ${path}\` → \`${code}\`" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$code" =~ ^2[0-9][0-9]$ ]]
+
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@d6159e42bf2213e1392ee66089e8cb402dd61764 # v1.32.0
+
+      - name: Databricks auth for the next steps (SP, OAuth M2M)
+        run: |
+          # Values are already masked by the secrets action; $GITHUB_ENV makes them
+          # available to later steps of THIS job only.
+          {
+            echo "DATABRICKS_HOST=${{ vars.DATABRICKS_HOST }}"
+            echo "DATABRICKS_CLIENT_ID=$DBX_CLIENT_ID"
+            echo "DATABRICKS_CLIENT_SECRET=$DBX_CLIENT_SECRET"
+            echo "DATABRICKS_AUTH_TYPE=oauth-m2m"
+          } >> "$GITHUB_ENV"
+
+      - name: Hand the PAT to Databricks (secret scope, via stdin)
+        run: |
+          # Never as a job parameter: those are stored in plain text in the run.
+          printf '%s' "$NEWAPI_PAT" | databricks secrets put-secret "$DBX_SCOPE" "$DBX_SECRET_KEY"
+          echo "PAT written to scope '$DBX_SCOPE', key '$DBX_SECRET_KEY'"
+
+      - name: Deploy notebook + config + schemas to the workspace
+        run: |
+          databricks workspace delete "$WS_DIR" --recursive >/dev/null 2>&1 || true   # clean copy
+          databricks workspace mkdirs "$WS_DIR"
+          databricks workspace import-dir newapi "$WS_DIR" --overwrite >/dev/null
+          echo "Deployed $(git rev-parse --short HEAD) to $WS_DIR"
+
+      - name: Run validation notebook (serverless, one-time run)
+        id: nb
+        run: |
+          params=$(jq -n --arg endpoint "$ENDPOINT" --arg mode "$MODE" --arg base_url "$NEWAPI_BASE_URL" \
+            --arg secret_scope "$DBX_SCOPE" --arg secret_key "$DBX_SECRET_KEY" \
+            --arg root_dir "$WS_DIR" --arg git_sha "$GITHUB_SHA" '$ARGS.named')
+          jq -n --arg nb "$WS_DIR/validate_api" --argjson bp "$params" --arg name "newapi-check-$GITHUB_RUN_ID" \
+            '{run_name: $name, timeout_seconds: 1200,
+              tasks: [{task_key: "validate", notebook_task: {notebook_path: $nb, base_parameters: $bp}}]}' \
+            > "$RUNNER_TEMP/submit.json"
+
+          run_id=$(databricks jobs submit --json @"$RUNNER_TEMP/submit.json" --no-wait -o json | jq -r .run_id)
+          echo "Submitted run $run_id"
+          while :; do
+            run=$(databricks jobs get-run "$run_id" -o json)
+            state=$(jq -r .state.life_cycle_state <<<"$run")
+            [[ "$state" =~ ^(TERMINATED|SKIPPED|INTERNAL_ERROR)$ ]] && break
+            echo "  $state ..."; sleep 10
+          done
+          jq '{run_id, run_page_url, state: .state | {life_cycle_state, result_state}}' <<<"$run"
+
+          task_run_id=$(jq -r '.tasks[0].run_id' <<<"$run")
+          databricks jobs get-run-output "$task_run_id" -o json > "$RUNNER_TEMP/output.json"
+          echo "run_page_url=$(jq -r .run_page_url <<<"$run")" >> "$GITHUB_OUTPUT"
+
+      - name: Report results
+        run: |
+          out="$RUNNER_TEMP/output.json"
+          if [[ "$(jq -r '.error // empty' "$out")" != "" ]]; then
+            echo "::error::Notebook raised an error (details on the run page): $(jq -r .error "$out" | head -c 300)"
+            echo "### ❌ Notebook error - see [run page](${{ steps.nb.outputs.run_page_url }})" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          jq -r '.notebook_output.result' "$out" > "$RUNNER_TEMP/result.json"
+          R="$RUNNER_TEMP/result.json"
+
+          # Log: per endpoint, checks and schema diff (names/types only - no payload values).
+          jq -r '.endpoints[] |
+            "=== \(.name)  \(.method) \(.path)  status=\(.status)  records=\(.records // 0)  fields=\(.field_count // 0)  -> \(.result)",
+            (.checks[] | "  \(.result)\t\(.check)\t\(.detail)"),
+            (.schema_diff[]? | "  \(.severity)\tschema:\(.change)\t\(.path): \(.expected // "-") -> \(.actual // "-")")' "$R"
+          echo "OVERALL: $(jq -r .overall "$R")"
+
+          # Job summary (markdown).
+          {
+            echo "### New API validation - mode \`$(jq -r .mode "$R")\` - overall **$(jq -r .overall "$R")**"
+            echo "[Databricks run](${{ steps.nb.outputs.run_page_url }})"
+            echo
+            echo "| endpoint | status | records | fields | schema diff (FAIL/WARN) | result |"
+            echo "|---|---|---|---|---|---|"
+            jq -r '.endpoints[] | "| \(.name) | \(.status) | \(.records // 0) | \(.field_count // 0) | \([.schema_diff[]? | select(.severity=="FAIL")] | length) / \([.schema_diff[]? | select(.severity=="WARN")] | length) | \(.result) |"' "$R"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Baseline mode: write inferred schemas for review (names/types only).
+          if [[ "$MODE" == "baseline" ]]; then
+            mkdir -p "$RUNNER_TEMP/schemas"
+            jq -c '.endpoints[] | select(.inferred_schema) | .inferred_schema' "$R" | while read -r s; do
+              name=$(jq -r .endpoint <<<"$s")
+              jq . <<<"$s" > "$RUNNER_TEMP/schemas/$name.json"
+              echo "Inferred schema for $name: $(jq '.fields | length' <<<"$s") fields ($(jq '[.fields[] | select(. == "unknown")] | length' <<<"$s") unknown)"
+            done
+          fi
+
+          [[ "$(jq -r .overall "$R")" != "FAIL" ]]
+
+      - name: Upload inferred schemas (baseline mode)
+        if: ${{ always() && env.MODE == 'baseline' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: newapi-schemas
+          path: ${{ runner.temp }}/schemas/*.json
+          if-no-files-found: ignore
+          retention-days: 7

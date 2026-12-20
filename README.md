@@ -21,6 +21,8 @@ values live in AWS Secrets Manager.
 | `bootstrap/` | S3 state bucket: versioned, SSE encrypted, TLS only, native S3 locking. Its own state is local. |
 | `infra/` | OIDC provider, IAM role and policy, the 3 secrets, the Databricks SP, its secret, the job and permissions, the GitHub env, its secrets and variables. |
 | `.github/workflows/run.yml` | The CI run (workflow_dispatch, or a push to `test`). |
+| `.github/workflows/newapi-check.yml` | New API payload and schema validation (see *New API validation*). |
+| `newapi/` | Validation notebook, endpoint config and expected schemas. |
 | `notebooks/hello_job.py` | The job notebook: prints `hello` and the current user. |
 | `notebooks/test_api.py` | Tests the new API from Databricks using a secret scope, without GitHub. |
 
@@ -213,6 +215,57 @@ Expected output: `{"with_token": 200, "without_token": 401}`. You can also open 
 the UI, attach **Serverless**, and run all. `dbutils.secrets` shows `[REDACTED]`
 if the PAT is ever printed. Rotating the PAT in AWS does **not** update the scope;
 re-run step 2 after rotating.
+
+### Explore a payload's schema (`notebooks/explore_api_schema.py`)
+
+This uses the same `sandbox-api` scope. It calls the API, plus any extra URLs (same token),
+and shows the status, the **inferred schema** (tree and DDL, merged across all rows), the
+data as a table, and a flattened view. It can also append the raw JSON to a Delta table.
+```bash
+databricks workspace import "/Users/$ME/sandbox-ci/explore_api_schema" --file notebooks/explore_api_schema.py \
+  --language PYTHON --format SOURCE --overwrite
+```
+Open it, attach **Serverless**, and fill the `extra_urls` widget, for example
+`https://api.github.com/repos/SantoshNair09/Databricks,https://api.github.com/repos/SantoshNair09/Databricks/commits?sha=test`.
+Then run all. Workspace output is private, so showing the full payload there is fine. Don't do that in the public CI logs.
+
+---
+
+## New API validation: the OneStream pattern (`newapi-check.yml`)
+
+GitHub Actions handles the secret; a Databricks notebook validates the payload and schema.
+`run.yml` (the stand-in for the existing DayForce workflow) is untouched.
+
+```
+newapi-check.yml (env dev)
+ ├─ OIDC → AWS → read PAT (sandbox-newapi/ci) + SP creds (sandbox-databricks/ci)
+ ├─ smoke test: curl base_url + first endpoint path → status code only
+ ├─ PAT → Databricks secret scope sandbox-newapi-ci (stdin; never a job parameter)
+ ├─ deploy newapi/ → /Shared/sandbox-newapi-ci/current (notebook + config + schemas)
+ ├─ one-time serverless run of validate_api (as the SP), poll until done
+ └─ report checks + schema diff (names/types only); upload inferred schemas in baseline mode
+```
+
+| File | Purpose |
+|---|---|
+| `newapi/config/endpoints.json` | Auth header format, and one entry per endpoint: path, method, `records_path`, `required_fields`, `min_records`, `schema_file`. **To add APIs 2 and 3, add entries here.** |
+| `newapi/validate_api.py` | Notebook: HTTP and payload checks, schema inference (`schema_of_json_agg`), comparison with the schema file. |
+| `newapi/schemas/<endpoint>.json` | Reviewed expected schema (field → type). See `newapi/schemas/README.md` for the diff rules. |
+| `infra/newapi.tf` | Secret scope with SP WRITE, the deploy folder with SP CAN_MANAGE, and env vars `NEWAPI_BASE_URL`, `DBX_NEWAPI_SCOPE`, `DBX_NEWAPI_WORKSPACE_DIR`. |
+
+```bash
+gh workflow run newapi-check.yml --ref test -f endpoint=user_profile -f mode=baseline   # 1. infer
+gh run download <run-id> -n newapi-schemas -D newapi/schemas                            # 2. review + commit
+gh workflow run newapi-check.yml --ref test                                             # 3. validate (default)
+```
+A push to `test` that changes `newapi/**` also runs it in validate mode, for all endpoints.
+
+**To swap in OneStream:**
+- Set `newapi_base_url` in tfvars, or set the env var directly.
+- Point `NEW_API_SECRET_NAME` at the admin's secret. Its JSON must have a `pat` key, or change the alias in the workflow.
+- Adjust `auth` in the config if OneStream doesn't use `Bearer`.
+- Replace the endpoint entries, then run a baseline.
+- Note that GitHub-hosted runners **and** Databricks serverless both need network access to OneStream.
 
 ---
 

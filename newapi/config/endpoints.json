@@ -1,0 +1,21 @@
+{
+  "auth": {
+    "header": "Authorization",
+    "scheme": "Bearer"
+  },
+  "endpoints": [
+    {
+      "name": "user_profile",
+      "description": "Stand-in for OneStream endpoint #1 (GitHub GET /user)",
+      "method": "GET",
+      "path": "/user",
+      "query": {},
+      "body": null,
+      "records_path": "$",
+      "required_fields": ["login", "id", "type", "created_at"],
+      "min_records": 1,
+      "schema_file": "schemas/user_profile.json",
+      "timeout_seconds": 30
+    }
+  ]
+}

@@ -50,13 +50,38 @@ jobs:
           echo "### Old API (Basic): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
           [[ "$code" == "200" ]]
 
-      - name: 2) New API - PAT auth (prints status code only)
+      - name: 2) New API - PAT auth + safe payload preview
+        env:
+          # Repo is PUBLIC, so logs are public: print only these top-level fields.
+          # Change the list when you swap in a different API.
+          PAYLOAD_FIELDS: login,id,type,public_repos,created_at,html_url
         run: |
+          body="$RUNNER_TEMP/newapi-body.json"
+          headers="$RUNNER_TEMP/newapi-headers.txt"
+
           code=$(printf 'header = "Authorization: Bearer %s"\n' "$NEWAPI_PAT" \
-            | curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 -K - "$NEWAPI_API_URL") || code="curl-error"
+            | curl -sS -o "$body" -D "$headers" -w '%{http_code}' \
+                   --max-time 20 --retry 2 -H 'Accept: application/json' \
+                   -K - "$NEWAPI_API_URL") || code="curl-error"
           echo "New API HTTP status: $code"
           echo "### New API (PAT): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
           [[ "$code" == "200" ]]
+
+          echo "--- response headers (allow-list only)"
+          grep -iE '^(content-type|x-ratelimit-limit|x-ratelimit-remaining|github-authentication-token-expiration):' \
+            "$headers" | tr -d '\r' || true
+
+          if jq -e . "$body" >/dev/null 2>&1; then
+            echo "--- payload: top-level keys"
+            jq -c 'if type == "object" then keys else "\(type) with \(length) items" end' "$body"
+            echo "--- payload: selected fields ($PAYLOAD_FIELDS)"
+            jq --arg f "$PAYLOAD_FIELDS" \
+              'if type == "object" then with_entries(select(.key | IN($f | split(",")[]))) else . end' "$body"
+          else
+            echo "--- payload is not JSON ($(wc -c < "$body") bytes); not printing it"
+          fi
+
+          rm -f "$body" "$headers"
 
       - name: Install Databricks CLI
         uses: databricks/setup-cli@d6159e42bf2213e1392ee66089e8cb402dd61764 # v1.32.0

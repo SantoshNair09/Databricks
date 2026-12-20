@@ -26,3 +26,7 @@ backend.hcl
 secrets*.json
 
 .DS_Store
+
+# Python
+__pycache__/
+*.pyc
