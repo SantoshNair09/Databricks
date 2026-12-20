@@ -181,15 +181,38 @@ The URLs live in the secrets, so no code or Terraform changes are needed:
 
 ## Notebook test (new API from Databricks, no GitHub)
 
+The notebook goes in your **home folder**, not `/Shared/sandbox-ci`. Terraform owns
+that folder, and an extra notebook in it would block `terraform destroy`.
+
 ```bash
+export AWS_PROFILE=default AWS_REGION=eu-west-1
+ME=$(databricks current-user me -o json | jq -r .userName)
+
+# 1. Scope (Databricks-backed; you get MANAGE on it as the creator)
 databricks secrets create-scope sandbox-api
-databricks secrets put-secret sandbox-api newapi-url --string-value "https://httpbin.org/bearer"
-databricks secrets put-secret sandbox-api newapi-pat      # prompts; value not echoed or stored in history
-databricks workspace import /Shared/sandbox-ci/test_api --file notebooks/test_api.py --language PYTHON --format SOURCE --overwrite
+
+# 2. Copy URL + PAT from AWS Secrets Manager into the scope - piped, never printed
+aws secretsmanager get-secret-value --secret-id sandbox-newapi/ci --query SecretString --output text \
+  | jq -j .api_url | databricks secrets put-secret sandbox-api newapi-url
+aws secretsmanager get-secret-value --secret-id sandbox-newapi/ci --query SecretString --output text \
+  | jq -j .pat     | databricks secrets put-secret sandbox-api newapi-pat
+#    (or type it yourself: databricks secrets put-secret sandbox-api newapi-pat   -> hidden prompt)
+
+# 3. Import the notebook
+databricks workspace mkdirs "/Users/$ME/sandbox-ci"
+databricks workspace import "/Users/$ME/sandbox-ci/test_api" --file notebooks/test_api.py \
+  --language PYTHON --format SOURCE --overwrite
+
+# 4. Run it once on serverless (no job is created), then read its output
+jq -n --arg p "/Users/$ME/sandbox-ci/test_api" \
+  '{run_name:"sandbox-notebook-api-test", tasks:[{task_key:"test_api", notebook_task:{notebook_path:$p}}]}' \
+  | databricks jobs submit --json @/dev/stdin -o json > /tmp/nb_run.json
+databricks jobs get-run-output "$(jq -r '.tasks[0].run_id' /tmp/nb_run.json)" -o json | jq -r .notebook_output.result
 ```
-Open `/Shared/sandbox-ci/test_api`, attach **Serverless**, and run all. Expect
-`New API HTTP status: 200`, then `401` for the call without a token.
-`dbutils.secrets` redacts the PAT if it's ever printed.
+Expected output: `{"with_token": 200, "without_token": 401}`. You can also open the notebook in
+the UI, attach **Serverless**, and run all. `dbutils.secrets` shows `[REDACTED]`
+if the PAT is ever printed. Rotating the PAT in AWS does **not** update the scope;
+re-run step 2 after rotating.
 
 ---
 
@@ -224,7 +247,7 @@ Destroy in reverse order. **Infra first**, because its state lives in the bootst
 export GITHUB_TOKEN="$(gh auth token)"
 terraform -chdir=infra destroy          # IAM, OIDC provider, secrets (deleted immediately, no recovery window), Databricks SP, job, notebook, GitHub env
 databricks secrets delete-scope sandbox-api                     # manual: notebook test scope (if created)
-databricks workspace delete /Shared/sandbox-ci --recursive      # manual: only if you imported test_api (otherwise Terraform already removed it)
+databricks workspace delete "/Users/$(databricks current-user me -o json | jq -r .userName)/sandbox-ci" --recursive   # manual: notebook test folder
 terraform -chdir=bootstrap destroy      # state bucket, including all versions (force_destroy = true)
 ```
 Manual cleanup:

@@ -8,7 +8,7 @@
 # MAGIC Setup (local terminal, see README "Notebook test"):
 # MAGIC ```
 # MAGIC databricks secrets create-scope sandbox-api
-# MAGIC databricks secrets put-secret sandbox-api newapi-url --string-value "https://httpbin.org/bearer"
+# MAGIC databricks secrets put-secret sandbox-api newapi-url --string-value "https://api.github.com/user"
 # MAGIC databricks secrets put-secret sandbox-api newapi-pat        # prompts, value not echoed
 # MAGIC ```
 
@@ -38,3 +38,8 @@ no_auth = requests.get(api_url, timeout=20)
 print(f"New API without token HTTP status: {no_auth.status_code}")
 
 assert resp.status_code == 200, f"Expected 200 with Bearer token, got {resp.status_code}"
+
+# Status codes only - readable via `databricks jobs get-run-output`.
+import json
+
+dbutils.notebook.exit(json.dumps({"with_token": resp.status_code, "without_token": no_auth.status_code}))
