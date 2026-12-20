@@ -6,8 +6,25 @@ locals {
     Purpose   = "personal-sandbox"
   }, var.extra_tags)
 
-  oidc_host    = "token.actions.githubusercontent.com"
-  oidc_subject = "repo:${var.github_owner}/${var.github_repo}:environment:${var.github_environment}"
+  oidc_host = "token.actions.githubusercontent.com"
+
+  # GitHub OIDC "sub" claim. Repos using GitHub's immutable subject format
+  # (check: gh api repos/<owner>/<repo>/actions/oidc/customization/sub) send
+  #   repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:<env>
+  # which also defeats repo-rename/recreate hijacking. Legacy format:
+  #   repo:<owner>/<repo>:environment:<env>
+  oidc_subject = (var.github_oidc_immutable_subject
+    ? "repo:${var.github_owner}@${data.github_user.owner.id}/${var.github_repo}@${data.github_repository.this.repo_id}:environment:${var.github_environment}"
+    : "repo:${var.github_owner}/${var.github_repo}:environment:${var.github_environment}"
+  )
+}
+
+data "github_user" "owner" {
+  username = var.github_owner
+}
+
+data "github_repository" "this" {
+  full_name = "${var.github_owner}/${var.github_repo}"
 }
 
 # ---------------------------------------------------------------------------

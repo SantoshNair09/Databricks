@@ -33,6 +33,12 @@ variable "github_owner" {
   type        = string
 }
 
+variable "github_oidc_immutable_subject" {
+  description = "Repo uses GitHub's immutable OIDC sub format (owner@id/repo@id). See infra/aws.tf."
+  type        = bool
+  default     = true
+}
+
 variable "github_repo" {
   description = "Repository name (without owner)."
   type        = string

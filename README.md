@@ -87,7 +87,10 @@ terraform -chdir=infra apply tfplan
 - GitHub → Settings → Environments → `dev`: 4 secrets, 3 variables, branches `test`, `main`.
 - Databricks → Workflows: job `sandbox-ci-hello`, run as `sandbox-ci-sp`.
 - `aws iam get-role --role-name sandbox-gha-ci --query Role.AssumeRolePolicyDocument`:
-  the `sub` is exactly `repo:SantoshNair09/Databricks:environment:dev`.
+  the `sub` is exactly `repo:SantoshNair09@64711844/Databricks@1503572663:environment:dev`.
+  This repo uses GitHub's **immutable OIDC subject** (owner and repo IDs included).
+  Check yours with `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`.
+  If `use_immutable_subject` is false, set `github_oidc_immutable_subject = false`.
 
 ## Step 3: Set the old/new API secret values (AWS CLI)
 
@@ -150,7 +153,7 @@ The run's **Summary** page shows three lines: the old API status, the new API st
 
 | Step | Success | Typical failure |
 |---|---|---|
-| Configure AWS credentials | role assumed | `Not authorized to perform sts:AssumeRoleWithWebIdentity`: wrong repo, the job isn't in env `dev`, or the branch isn't allowed |
+| Configure AWS credentials | role assumed | `Not authorized to perform sts:AssumeRoleWithWebIdentity`: the token's `sub` doesn't match the trust policy (immutable vs legacy format, wrong repo, or the job isn't in env `dev`) |
 | Read CI secrets | env vars set (values masked) | `AccessDenied`: secret name mismatch |
 | 1) Old API | `Old API HTTP status: 200` | `401`: wrong user or password, or `CHANGE_ME` still set |
 | 2) New API | `New API HTTP status: 200` | `401`: missing or empty PAT |

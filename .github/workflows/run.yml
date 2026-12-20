@@ -50,12 +50,12 @@ jobs:
           echo "### Old API (Basic): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
           [[ "$code" == "200" ]]
 
-      - name: 2) New API - Bearer PAT (prints status code only)
+      - name: 2) New API - PAT auth (prints status code only)
         run: |
           code=$(printf 'header = "Authorization: Bearer %s"\n' "$NEWAPI_PAT" \
             | curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 -K - "$NEWAPI_API_URL") || code="curl-error"
           echo "New API HTTP status: $code"
-          echo "### New API (Bearer): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "### New API (PAT): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
           [[ "$code" == "200" ]]
 
       - name: Install Databricks CLI
