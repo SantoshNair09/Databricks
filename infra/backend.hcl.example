@@ -1,0 +1,7 @@
+# Generate the real file with:  terraform -chdir=../bootstrap output -raw backend_hcl > backend.hcl
+bucket       = "sandbox-tfstate-<ACCOUNT_ID>-eu-west-1"
+key          = "sandbox-ci/infra.tfstate"
+region       = "eu-west-1"
+profile      = "default"
+encrypt      = true
+use_lockfile = true

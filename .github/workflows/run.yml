@@ -1,0 +1,85 @@
+name: sandbox-ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [test]
+
+# Least privilege for the GITHUB_TOKEN; id-token lets the job request an OIDC token.
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: sandbox-ci
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment: dev # must match the IAM trust: repo:<owner>/<repo>:environment:dev
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash # implies -eo pipefail
+    steps:
+      - name: Configure AWS credentials (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-${{ github.run_id }}
+          role-duration-seconds: 900
+
+      - name: Read CI secrets from AWS Secrets Manager
+        uses: aws-actions/aws-secretsmanager-get-secrets@bead814eeb03652a37ff9666716466c9148f14c5 # v4.0.1
+        with:
+          # ALIAS,secret-name -> env vars ALIAS_<JSON_KEY>, each one auto-masked.
+          secret-ids: |
+            OLDAPI,${{ secrets.OLD_API_SECRET_NAME }}
+            NEWAPI,${{ secrets.NEW_API_SECRET_NAME }}
+            DBX,${{ secrets.DBX_SECRET_NAME }}
+          parse-json-secrets: true
+
+      - name: 1) Old API - Basic auth (prints status code only)
+        run: |
+          # Credentials go to curl via a config on stdin, never on the command line.
+          code=$(printf 'user = "%s:%s"\n' "$OLDAPI_USERNAME" "$OLDAPI_PASSWORD" \
+            | curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 -K - "$OLDAPI_API_URL") || code="curl-error"
+          echo "Old API HTTP status: $code"
+          echo "### Old API (Basic): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$code" == "200" ]]
+
+      - name: 2) New API - Bearer PAT (prints status code only)
+        run: |
+          code=$(printf 'header = "Authorization: Bearer %s"\n' "$NEWAPI_PAT" \
+            | curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 -K - "$NEWAPI_API_URL") || code="curl-error"
+          echo "New API HTTP status: $code"
+          echo "### New API (Bearer): \`$code\`" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$code" == "200" ]]
+
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@d6159e42bf2213e1392ee66089e8cb402dd61764 # v1.32.0
+
+      - name: 3) Databricks - sign in as SP (OAuth M2M) and run job
+        env:
+          DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+          DATABRICKS_CLIENT_ID: ${{ env.DBX_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ env.DBX_CLIENT_SECRET }}
+          DATABRICKS_AUTH_TYPE: oauth-m2m
+          JOB_ID: ${{ vars.DATABRICKS_JOB_ID }}
+        run: |
+          echo "--- current-user me"
+          databricks current-user me -o json | jq '{userName, displayName, active}'
+
+          echo "--- jobs run-now $JOB_ID (waits for completion)"
+          run=$(databricks jobs run-now "$JOB_ID" --timeout 20m -o json)
+          echo "$run" | jq '{run_id, run_page_url, state: .state}'
+
+          result=$(echo "$run" | jq -r '.state.result_state')
+          task_run_id=$(echo "$run" | jq -r '.tasks[0].run_id')
+          echo "--- notebook output"
+          databricks jobs get-run-output "$task_run_id" -o json | jq -r '.notebook_output.result // "(no output)"'
+
+          echo "### Databricks job run: \`$result\`" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$result" == "SUCCESS" ]]

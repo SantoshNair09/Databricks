@@ -1,0 +1,8 @@
+prefix             = "sandbox-"
+aws_region         = "eu-west-1"
+aws_profile        = "default"
+github_owner       = "SantoshNair09"
+github_repo        = "Databricks"
+databricks_host    = "https://dbc-6e3e479e-ef8f.cloud.databricks.com"
+databricks_profile = "DEFAULT"
+databricks_account_id = "<your-account-id: databricks auth describe>"
